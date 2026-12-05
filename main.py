@@ -16,8 +16,10 @@ from src.core.dependencies import (
     set_imap_service,
     get_imap_service,
     set_chroma_service,
-    get_drive_service,
     set_drive_service,
+    set_mcp_client_service,
+    get_drive_rest_service,
+    set_drive_rest_service,
     set_telegram_service,
     set_token_tracker_service,
     get_token_tracker_service,
@@ -30,7 +32,9 @@ from src.utils.logger import setup_logger, get_logger
 from src.services import (
     IMAPService,
     ChromaDBService,
+    GoogleMCPClientService,
     GoogleDriveService,
+    GoogleDriveRestService,
     TelegramBotService,
     TokenTrackerService,
     GeminiRouterService,
@@ -301,7 +305,7 @@ async def drive_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     try:
         settings = get_settings()
         cloud_service = get_academic_cloud_service()
-        drive_service = get_drive_service()
+        drive_service = get_drive_rest_service()
         
         # 2. Téléchargement et extraction locale (SSD)
         temp_dir, extracted_files = await cloud_service.download_and_extract()
@@ -380,10 +384,27 @@ async def main() -> None:
         chroma_service = ChromaDBService(persist_directory=chroma_dir, embedding_model_name=settings.EMBEDDING_MODEL_NAME)
         set_chroma_service(chroma_service)
         
-        # - Service Google Drive (OAuth)
-        drive_service = GoogleDriveService(credentials_path=settings.GOOGLE_CREDENTIALS_PATH, token_path=settings.GOOGLE_TOKEN_PATH)
+        # - Service Client MCP Google Workspace (OAuth agent IA pour Drive, Calendar, Tasks)
+        mcp_client_service = GoogleMCPClientService(
+            credentials_path=settings.GOOGLE_MCP_CREDENTIALS_PATH,
+            token_path=settings.GOOGLE_MCP_TOKEN_PATH,
+            timeout_seconds=settings.GOOGLE_MCP_TIMEOUT_SECONDS,
+        )
+        await mcp_client_service.authenticate()
+        set_mcp_client_service(mcp_client_service)
+
+        # - Service Google Drive MCP (utilisé par les outils de l'Agent IA)
+        drive_service = GoogleDriveService(mcp_client=mcp_client_service)
         await drive_service.authenticate()
         set_drive_service(drive_service)
+
+        # - Service Google Drive REST (dédié exclusivement à la commande déterministe /drive)
+        drive_rest_service = GoogleDriveRestService(
+            credentials_path=settings.GOOGLE_CREDENTIALS_PATH,
+            token_path=settings.GOOGLE_TOKEN_PATH,
+        )
+        await drive_rest_service.authenticate()
+        set_drive_rest_service(drive_rest_service)
 
         # - Service IMAP (Messagerie Académique)
         imap_service = IMAPService(host=settings.IMAP_HOST, user=settings.IMAP_USER, password=settings.IMAP_PASSWORD, port=settings.IMAP_PORT)
