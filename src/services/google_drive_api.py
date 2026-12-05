@@ -1,486 +1,510 @@
-from typing import Optional, List, Dict, Any
-import os
-import io
+"""
+Service Google Drive basé sur le serveur MCP officiel Google Workspace (drivemcp).
+
+Conserve exactement la même façade publique et les mêmes contrats de retour que
+l'ancienne implémentation REST afin que src/tools/drive_tools.py, src/tools/mail_tools.py
+et OrchestratorAgent fonctionnent sans aucune modification.
+"""
+
+from __future__ import annotations
+
 import asyncio
-from typing import Optional, List, Dict, Any
+import base64
 import mimetypes
+import os
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
-
+from src.core.config import get_settings
+from src.core.dependencies import get_mcp_client_service
+from src.core.exceptions import GoogleAPIError
 from src.utils import get_logger
-from src.core import GoogleAPIError
 
-# Initialisation du logger pour ce module
+if TYPE_CHECKING:
+    from src.services.google_mcp_client import GoogleMCPClientService
+
 logger = get_logger(__name__)
+
+# Formats riches pris en charge nativement par l'outil MCP read_file_content
+_MCP_READ_SUPPORTED_MIMES = (
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.",
+    "application/vnd.oasis.opendocument.",
+    "application/x-vnd.oasis.opendocument.text",
+    "application/vnd.google-apps.spreadsheet",
+    "application/vnd.google-apps.presentation",
+)
+
 
 class GoogleDriveService:
     """
-    Gère l'authentification OAuth 2.0 et les opérations sur l'espace Google Drive.
+    Gère les opérations Google Drive des agents IA via le serveur MCP officiel drivemcp.
     """
 
-    def __init__(self, credentials_path: str = "credentials.json", token_path: str = "token.json") -> None:
+    def __init__(
+        self,
+        credentials_path: Optional[str] = None,
+        token_path: Optional[str] = None,
+        mcp_client: Optional[GoogleMCPClientService] = None,
+    ) -> None:
         """
-        Initialise le service Drive avec gestion sécurisée des tokens OAuth et un verrou pour les écritures.
+        Initialise le service Drive MCP.
 
-        Args:
-            credentials_path (str): Chemin vers le fichier credentials.json fourni par GCP.
-            token_path (str): Chemin pour stocker le token de rafraîchissement local.
+        Les paramètres credentials_path et token_path sont conservés par compatibilité
+        avec les appelants existants ; l'authentification réelle est déléguée à GoogleMCPClientService.
         """
-        self.credentials_path = credentials_path
-        self.token_path = token_path
-        self.scopes = [
-            'https://www.googleapis.com/auth/drive',
-            'https://www.googleapis.com/auth/calendar',
-            'https://www.googleapis.com/auth/tasks'
-        ]
-        self.service = None
-        
-        # Verrou pour s'assurer qu'on ne lit/écrit pas le même fichier en parallèle
+        settings = get_settings()
+        self.credentials_path: str = credentials_path or settings.GOOGLE_MCP_CREDENTIALS_PATH
+        self.token_path: str = token_path or settings.GOOGLE_MCP_TOKEN_PATH
+        self._mcp_client: Optional[GoogleMCPClientService] = mcp_client
         self._lock = asyncio.Lock()
 
+        logger.debug("GoogleDriveService (MCP) initialisé.")
+
+    def _get_mcp_client(self) -> GoogleMCPClientService:
+        """Récupère le client MCP injecté ou le singleton du registre de dépendances."""
+        if self._mcp_client is not None:
+            return self._mcp_client
+        try:
+            return get_mcp_client_service()
+        except RuntimeError as e:
+            logger.error(f"Client MCP non initialisé dans le registre : {e}")
+            raise GoogleAPIError(f"Service MCP Google non initialisé : {e}")
+
+    @staticmethod
+    def _escape_query(value: str) -> str:
+        """Échappe les apostrophes pour les clauses de requête Drive search_files."""
+        return value.replace("\\", "\\\\").replace("'", "\\'")
+
+    @staticmethod
+    def _extract_file_obj(result: Dict[str, Any]) -> Dict[str, Any]:
+        """Extrait le dictionnaire représentant un fichier depuis la réponse MCP."""
+        nested = result.get("file")
+        if isinstance(nested, dict):
+            return nested
+        return result
+
+    @staticmethod
+    def _decode_base64_utf8(encoded: str) -> str:
+        """Décode un contenu base64 renvoyé par download_file_content en texte UTF-8 propre."""
+        if not encoded:
+            return ""
+        raw_bytes = base64.b64decode(encoded)
+        return raw_bytes.decode("utf-8-sig")
+
+    @staticmethod
+    def _read_file_bytes_sync(file_path: str) -> bytes:
+        """Lit un fichier binaire local (appelé via asyncio.to_thread)."""
+        with open(file_path, "rb") as f:
+            return f.read()
 
     async def authenticate(self) -> None:
         """
-        Vérifie la validité du token existant ou lance le flux d'authentification OAuth.
-        Méthode asynchrone non-bloquante.
+        Valide l'authentification OAuth 2.0 MCP via GoogleMCPClientService.
         """
-        await asyncio.to_thread(self._authenticate_sync)
+        mcp_client = self._get_mcp_client()
+        await mcp_client.authenticate()
+        logger.info("Authentification Google Drive (MCP) validée.")
 
-    def _authenticate_sync(self) -> None:
-        """Logique synchrone d'authentification Google avec protection Headless."""
-        creds = None
-        logger.debug("Vérification des tokens Google Drive...")
-
-        # Chargement du token s'il existe
-        if os.path.exists(self.token_path):
-            try:
-                creds = Credentials.from_authorized_user_file(self.token_path, self.scopes)
-            except Exception as e:
-                logger.warning(f"Le fichier token.json est corrompu ou illisible : {e}")
-
-        # Si pas de credentials valides, on authentifie
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                logger.info("Rafraîchissement du token Google Drive...")
-                try:
-                    creds.refresh(Request())
-                except Exception as e:
-                    logger.error(f"Échec du rafraîchissement du token : {e}")
-                    raise GoogleAPIError("Le token a expiré de manière irrévocable (ou a été révoqué).")
-            else:
-                # --- NOUVEAU : Protection Anti-Figeage (Headless) ---
-                # Si on est sur Linux (posix) et qu'il n'y a pas de variable DISPLAY (pas d'écran)
-                if os.name == 'posix' and 'DISPLAY' not in os.environ:
-                    logger.critical(
-                        "🔒 ENVIRONNEMENT SANS ÉCRAN DÉTECTÉ (Headless).\n"
-                        "Le programme refuse de lancer le navigateur web pour éviter de se figer.\n"
-                        "💡 SOLUTION : Lancez l'application sur votre PC, connectez-vous à Google, "
-                        "puis transférez le fichier 'token.json' généré sur ce Raspberry Pi."
-                    )
-                    raise GoogleAPIError("Authentification initiale impossible sur un serveur sans interface graphique.")
-                
-                logger.info("Lancement du flux d'authentification OAuth local (Navigateur requis)...")
-                try:
-                    flow = InstalledAppFlow.from_client_secrets_file(self.credentials_path, self.scopes)
-                    creds = flow.run_local_server(port=0)
-                except Exception as e:
-                    logger.error(f"Erreur lors de l'authentification via credentials.json : {e}")
-                    raise GoogleAPIError(f"Vérifiez votre fichier credentials.json : {e}")
-
-            # Sauvegarde du nouveau token
-            with open(self.token_path, 'w') as token:
-                token.write(creds.to_json())
-
-        try:
-            self.service = build('drive', 'v3', credentials=creds)
-            logger.info("Authentification Google Drive réussie.")
-        except Exception as e:
-            logger.error(f"Erreur lors de la construction du service Drive : {e}")
-            raise GoogleAPIError(f"Construction du service Drive échouée : {e}")
-
-    async def find_file_or_folder(self, name: str, mime_type: Optional[str] = None, parent_id: Optional[str] = None) -> Optional[str]:
+    async def find_file_or_folder(
+        self,
+        name: str,
+        mime_type: Optional[str] = None,
+        parent_id: Optional[str] = None,
+    ) -> Optional[str]:
         """
-        Recherche un fichier ou un dossier par son nom exact dans le Drive.
+        Recherche un fichier ou un dossier par son nom exact dans Google Drive via MCP.
         """
         async with self._lock:
-            return await asyncio.to_thread(self._find_file_or_folder_sync, name, mime_type, parent_id)
+            mcp_client = self._get_mcp_client()
+            escaped_name = self._escape_query(name)
+            query = f"title = '{escaped_name}' and trashed = false"
+            if mime_type:
+                query += f" and mimeType = '{self._escape_query(mime_type)}'"
+            if parent_id:
+                query += f" and parentId = '{self._escape_query(parent_id)}'"
 
-    def _find_file_or_folder_sync(self, name: str, mime_type: Optional[str] = None, parent_id: Optional[str] = None) -> Optional[str]:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié. Appelez authenticate() d'abord.")
+            logger.debug(f"Recherche Google Drive (MCP) avec la requête : {query}")
 
-        query = f"name = '{name}' and trashed = false"
-        if mime_type:
-            query += f" and mimeType = '{mime_type}'"
-        if parent_id:
-            query += f" and '{parent_id}' in parents"
-
-        logger.debug(f"Recherche Google Drive avec la requête : {query}")
-
-        try:
-            results = self.service.files().list(
-                q=query, spaces='drive', fields='files(id, name)'
-            ).execute()
-            
-            items = results.get('files', [])
-            if not items:
-                return None
-            return items[0]['id']
-        except Exception as e:
-            logger.error(f"Erreur lors de la recherche Drive pour '{name}' : {e}")
-            raise GoogleAPIError(f"Recherche Drive échouée : {e}")
+            try:
+                result = await mcp_client.call_tool(
+                    "drive",
+                    "search_files",
+                    {
+                        "query": query,
+                        "pageSize": 1,
+                        "excludeContentSnippets": True,
+                    },
+                )
+                items = result.get("files", [])
+                if not items or not isinstance(items, list):
+                    return None
+                first = items[0]
+                return str(first.get("id")) if isinstance(first, dict) and first.get("id") else None
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur lors de la recherche Drive (MCP) pour '{name}' : {e}")
+                raise GoogleAPIError(f"Recherche Drive échouée : {e}")
 
     async def create_folder(self, folder_name: str, parent_id: Optional[str] = None) -> str:
         """
-        Crée un nouveau dossier.
+        Crée un nouveau dossier sur Google Drive via MCP et retourne son ID.
         """
         async with self._lock:
-            return await asyncio.to_thread(self._create_folder_sync, folder_name, parent_id)
+            mcp_client = self._get_mcp_client()
+            payload: Dict[str, Any] = {
+                "title": folder_name,
+                "contentMimeType": "application/vnd.google-apps.folder",
+            }
+            if parent_id:
+                payload["parentId"] = parent_id
 
-    def _create_folder_sync(self, folder_name: str, parent_id: Optional[str] = None) -> str:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-
-        file_metadata = {
-            'name': folder_name,
-            'mimeType': 'application/vnd.google-apps.folder'
-        }
-        if parent_id:
-            file_metadata['parents'] = [parent_id]
-
-        try:
-            file = self.service.files().create(body=file_metadata, fields='id').execute()
-            folder_id = file.get('id')
-            logger.info(f"Dossier '{folder_name}' créé avec succès (ID: {folder_id}).")
-            return folder_id
-        except Exception as e:
-            logger.error(f"Erreur lors de la création du dossier '{folder_name}' : {e}")
-            raise GoogleAPIError(f"Création de dossier échouée : {e}")
+            try:
+                result = await mcp_client.call_tool(
+                    "drive",
+                    "create_file",
+                    payload,
+                    auto_approve_elicitation=True,
+                )
+                file_obj = self._extract_file_obj(result)
+                folder_id = str(file_obj.get("id", ""))
+                if not folder_id:
+                    raise GoogleAPIError(f"Réponse MCP create_file dossier sans ID : {result}")
+                logger.info(f"Dossier '{folder_name}' créé avec succès via MCP (ID: {folder_id}).")
+                return folder_id
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur lors de la création du dossier '{folder_name}' (MCP) : {e}")
+                raise GoogleAPIError(f"Création de dossier échouée : {e}")
 
     async def download_file_content(self, file_id: str) -> str:
         """
-        Télécharge le contenu textuel brut d'un fichier hébergé sur Drive (ex: .md, .txt).
-        Sert à l'étape 'Read' de la mécanique Read-Rewrite-Replace.
+        Télécharge le contenu textuel brut d'un fichier hébergé sur Drive (ex: .md, .txt) via MCP.
+        Sert à l'étape 'Read' de la mécanique Read-Rewrite-Replace (Main Courante).
         """
         async with self._lock:
-            return await asyncio.to_thread(self._download_file_content_sync, file_id)
-
-    def _download_file_content_sync(self, file_id: str) -> str:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-
-        logger.debug(f"Téléchargement du fichier ID {file_id}...")
-        try:
-            request = self.service.files().get_media(fileId=file_id)
-            fh = io.BytesIO()
-            downloader = MediaIoBaseDownload(fh, request)
-            
-            done = False
-            while done is False:
-                status, done = downloader.next_chunk()
-            
-            content = fh.getvalue().decode('utf-8')
-            logger.info(f"Contenu du fichier {file_id} téléchargé avec succès.")
-            return content
-        except Exception as e:
-            logger.error(f"Erreur de téléchargement pour le fichier {file_id} : {e}")
-            raise GoogleAPIError(f"Téléchargement Drive échoué : {e}")
-
+            mcp_client = self._get_mcp_client()
+            logger.debug(f"Téléchargement (MCP) du fichier ID {file_id}...")
+            try:
+                result = await mcp_client.call_tool(
+                    "drive",
+                    "download_file_content",
+                    {"fileId": file_id},
+                )
+                encoded = result.get("content", "")
+                if not isinstance(encoded, str):
+                    raise GoogleAPIError(f"Format de contenu inattendu pour le fichier {file_id}.")
+                content = self._decode_base64_utf8(encoded)
+                logger.info(f"Contenu du fichier {file_id} téléchargé avec succès via MCP.")
+                return content
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur de téléchargement (MCP) pour le fichier {file_id} : {e}")
+                raise GoogleAPIError(f"Téléchargement Drive échoué : {e}")
 
     async def search_files_by_content(
-        self, 
-        query_string: str, 
-        limit: int = 3, 
-        excluded_prefixes: Optional[List[str]] = None
+        self,
+        query_string: str,
+        limit: int = 3,
+        excluded_prefixes: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Recherche plein texte dans le Drive. Retourne l'ID, le nom, le type et le lien d'accès.
-        Permet d'exclure des fichiers dont le nom contient certains préfixes (ex: R26_).
+        Recherche plein texte dans Google Drive via MCP.
+        Normalise la sortie (id, name, mimeType, webViewLink) pour compatibilité stricte avec drive_tools.py.
         """
         async with self._lock:
-            return await asyncio.to_thread(
-                self._search_files_by_content_sync, 
-                query_string, 
-                limit, 
-                excluded_prefixes
-            )
+            mcp_client = self._get_mcp_client()
+            escaped_q = self._escape_query(query_string)
+            query = f"fullText contains '{escaped_q}' and trashed = false"
 
-    def _search_files_by_content_sync(
-        self, 
-        query_string: str, 
-        limit: int,
-        excluded_prefixes: Optional[List[str]] = None
-    ) -> List[Dict[str, Any]]:
-        
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-        
-        # Opérateur 'fullText contains' pour chercher dans le contenu des documents
-        query = f"fullText contains '{query_string}' and trashed = false"
-        
-        # --- Injection des exclusions d'archives ---
-        if excluded_prefixes:
-            for prefix in excluded_prefixes:
-                query += f" and not name contains '{prefix}'"
+            if excluded_prefixes:
+                for prefix in excluded_prefixes:
+                    query += f" and not title contains '{self._escape_query(prefix)}'"
 
-        logger.debug(f"Recherche plein texte Drive : {query}")
-        
-        try:
-            results = self.service.files().list(
-                q=query,
-                pageSize=limit,
-                fields="nextPageToken, files(id, name, mimeType, webViewLink)",
-                orderBy="modifiedTime desc" 
-            ).execute()
-            
-            return results.get('files', [])
-        except Exception as e:
-            logger.error(f"Erreur lors de la recherche plein texte Drive : {e}")
-            raise GoogleAPIError(f"Recherche plein texte échouée : {e}")
+            logger.debug(f"Recherche plein texte Drive (MCP) : {query}")
+
+            try:
+                result = await mcp_client.call_tool(
+                    "drive",
+                    "search_files",
+                    {
+                        "query": query,
+                        "pageSize": limit,
+                        "orderBy": "modifiedTime desc",
+                        "excludeContentSnippets": True,
+                    },
+                )
+                raw_files = result.get("files", [])
+                if not isinstance(raw_files, list):
+                    return []
+
+                normalized: List[Dict[str, Any]] = []
+                for f in raw_files:
+                    if not isinstance(f, dict):
+                        continue
+                    normalized.append(
+                        {
+                            "id": str(f.get("id", "")),
+                            "name": f.get("title") or f.get("name") or "",
+                            "mimeType": f.get("mimeType", ""),
+                            "webViewLink": f.get("viewUrl") or f.get("webViewLink") or "",
+                        }
+                    )
+                return normalized
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur lors de la recherche plein texte Drive (MCP) : {e}")
+                raise GoogleAPIError(f"Recherche plein texte échouée : {e}")
 
     async def get_file_text_content(self, file_id: str, mime_type: str) -> str:
         """
-        Exporte (Google Docs) ou télécharge (Fichiers bruts) le contenu au format texte.
+        Exporte (Google Docs), télécharge (texte brut/.md) ou extrait (PDF/Office via read_file_content)
+        le contenu textuel d'un fichier Drive via MCP.
         """
         async with self._lock:
-            return await asyncio.to_thread(self._get_file_text_content_sync, file_id, mime_type)
+            mcp_client = self._get_mcp_client()
+            try:
+                if "application/vnd.google-apps.document" in mime_type:
+                    result = await mcp_client.call_tool(
+                        "drive",
+                        "download_file_content",
+                        {"fileId": file_id, "exportMimeType": "text/plain"},
+                    )
+                    return self._decode_base64_utf8(str(result.get("content", "")))
 
-    def _get_file_text_content_sync(self, file_id: str, mime_type: str) -> str:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-        
-        try:
-            # Traitement spécifique selon la nature du fichier
-            if 'application/vnd.google-apps.document' in mime_type:
-                request = self.service.files().export_media(fileId=file_id, mimeType='text/plain')
-            elif 'text/plain' in mime_type or 'text/markdown' in mime_type:
-                request = self.service.files().get_media(fileId=file_id)
-            else:
+                if "text/plain" in mime_type or "text/markdown" in mime_type:
+                    result = await mcp_client.call_tool(
+                        "drive",
+                        "download_file_content",
+                        {"fileId": file_id},
+                    )
+                    return self._decode_base64_utf8(str(result.get("content", "")))
+
+                if any(mime_type.startswith(prefix) for prefix in _MCP_READ_SUPPORTED_MIMES):
+                    result = await mcp_client.call_tool(
+                        "drive",
+                        "read_file_content",
+                        {"fileId": file_id},
+                    )
+                    return str(result.get("fileContent", ""))
+
                 raise ValueError(f"Type de fichier non supporté pour l'extraction : {mime_type}")
+            except ValueError:
+                raise
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur d'extraction de texte (MCP) pour {file_id} : {e}")
+                raise GoogleAPIError(f"Extraction de texte échouée : {e}")
 
-            fh = io.BytesIO()
-            downloader = MediaIoBaseDownload(fh, request)
-            
-            done = False
-            while not done:
-                status, done = downloader.next_chunk()
-            
-            return fh.getvalue().decode('utf-8')
-        except ValueError as ve:
-            raise ve
-        except Exception as e:
-            logger.error(f"Erreur d'extraction de texte pour {file_id} : {e}")
-            raise GoogleAPIError(f"Extraction de texte échouée : {e}")
-
-
-    async def create_google_doc(self, title: str, html_content: str, parent_id: Optional[str] = None) -> Dict[str, str]:
+    async def create_google_doc(
+        self,
+        title: str,
+        html_content: str,
+        parent_id: Optional[str] = None,
+    ) -> Dict[str, str]:
         """
-        Crée un document Google Docs formaté à partir de code HTML.
+        Crée un document Google Docs formaté à partir de code HTML via MCP.
         """
         async with self._lock:
-            return await asyncio.to_thread(self._create_google_doc_sync, title, html_content, parent_id)
+            mcp_client = self._get_mcp_client()
+            logger.debug(f"Création (MCP) du Google Doc '{title}'...")
 
-    def _create_google_doc_sync(self, title: str, html_content: str, parent_id: Optional[str] = None) -> Dict[str, str]:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-        
-        try:
-            logger.debug(f"Création du Google Doc '{title}'...")
-            file_metadata = {
-                'name': title,
-                'mimeType': 'application/vnd.google-apps.document'
+            payload: Dict[str, Any] = {
+                "title": title,
+                "textContent": html_content,
+                "contentMimeType": "text/html",
+                "disableConversionToGoogleType": False,
             }
             if parent_id:
-                file_metadata['parents'] = [parent_id]
-                
-            # C'est ici que la magie opère : Drive convertit automatiquement le HTML en Docs
-            media_body = MediaIoBaseUpload(
-                io.BytesIO(html_content.encode('utf-8')), 
-                mimetype='text/html', 
-                resumable=True
-            )
-            
-            file = self.service.files().create(
-                body=file_metadata,
-                media_body=media_body,
-                fields='id, webViewLink'
-            ).execute()
-            
-            logger.info(f"Document '{title}' créé avec succès (ID: {file.get('id')}).")
-            return {"id": file.get('id'), "link": file.get('webViewLink')}
-            
-        except Exception as e:
-            logger.error(f"Erreur lors de la création du Google Doc : {e}")
-            raise GoogleAPIError(f"Création de document échouée : {e}")
+                payload["parentId"] = parent_id
 
+            try:
+                result = await mcp_client.call_tool(
+                    "drive",
+                    "create_file",
+                    payload,
+                    auto_approve_elicitation=True,
+                )
+                file_obj = self._extract_file_obj(result)
+                doc_id = str(file_obj.get("id", ""))
+                doc_link = str(file_obj.get("viewUrl") or file_obj.get("webViewLink") or "")
+                if not doc_id:
+                    raise GoogleAPIError(f"Réponse MCP create_file Google Doc sans ID : {result}")
+                logger.info(f"Document '{title}' créé avec succès via MCP (ID: {doc_id}).")
+                return {"id": doc_id, "link": doc_link}
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur lors de la création du Google Doc (MCP) : {e}")
+                raise GoogleAPIError(f"Création de document échouée : {e}")
 
     async def update_file_content(self, file_id: str, new_content: str) -> bool:
         """
-        Écrase intégralement le contenu d'un fichier existant sur Drive avec de nouvelles données (utilisé pour la main courante).
+        Écrase intégralement le contenu d'un fichier texte/blob existant sur Drive
+        via MCP upload_file_revision (utilisé pour la Main Courante).
         """
         async with self._lock:
-            return await asyncio.to_thread(self._update_file_content_sync, file_id, new_content)
+            mcp_client = self._get_mcp_client()
+            logger.debug(f"Mise à jour (MCP) du fichier ID {file_id}...")
 
-    def _update_file_content_sync(self, file_id: str, new_content: str) -> bool:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
+            payload: Dict[str, Any] = {
+                "fileId": file_id,
+                "textContent": new_content,
+                "contentMimeType": "text/plain",
+            }
 
-        logger.debug(f"Mise à jour du fichier ID {file_id}...")
-        try:
-            media_body = MediaIoBaseUpload(
-                io.BytesIO(new_content.encode('utf-8')), 
-                mimetype='text/plain', 
-                resumable=True
-            )
-            
-            # Appel à l'API pour mettre à jour
-            self.service.files().update(
-                fileId=file_id,
-                media_body=media_body
-            ).execute()
-            
-            logger.info(f"Fichier {file_id} écrasé et mis à jour avec succès.")
-            return True
-        except Exception as e:
-            logger.error(f"Erreur lors de la mise à jour du fichier {file_id} : {e}")
-            raise GoogleAPIError(f"Mise à jour Drive échouée : {e}")
+            try:
+                await mcp_client.call_tool(
+                    "drive",
+                    "upload_file_revision",
+                    payload,
+                    auto_approve_elicitation=True,
+                )
+                logger.info(f"Fichier {file_id} écrasé et mis à jour avec succès via MCP.")
+                return True
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur lors de la mise à jour (MCP) du fichier {file_id} : {e}")
+                raise GoogleAPIError(f"Mise à jour Drive échouée : {e}")
 
-
-    async def upload_physical_file(self, file_path: str, parent_id: Optional[str] = None) -> Optional[str]:
+    async def upload_physical_file(
+        self,
+        file_path: str,
+        parent_id: Optional[str] = None,
+    ) -> Optional[str]:
         """
-        Upload un fichier physique stocké localement vers Google Drive.
-        Méthode asynchrone non-bloquante.
-        
-        Args:
-            file_path (str): Le chemin complet vers le fichier sur le disque dur.
-            parent_id (Optional[str]): L'ID du dossier cible sur Drive. Si None, upload à la racine.
-            
-        Returns:
-            Optional[str]: L'ID du fichier créé sur Drive, ou None en cas d'échec.
+        Uploade un fichier physique local (ex: pièce jointe e-mail) vers Google Drive via MCP
+        en conservant son type MIME d'origine (disableConversionToGoogleType=True).
         """
         async with self._lock:
-            return await asyncio.to_thread(self._upload_physical_file_sync, file_path, parent_id)
+            mcp_client = self._get_mcp_client()
+            filename = os.path.basename(file_path)
+            mime_type, _ = mimetypes.guess_type(file_path)
+            if mime_type is None:
+                mime_type = "application/octet-stream"
 
-    def _upload_physical_file_sync(self, file_path: str, parent_id: Optional[str] = None) -> Optional[str]:
-        """Logique synchrone d'upload de fichier physique."""
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-            
-        # Extraction du nom du fichier à partir du chemin complet
-        filename = os.path.basename(file_path)
-        
-        # Devine le type MIME du fichier (ex: application/pdf pour un .pdf)
-        mime_type, _ = mimetypes.guess_type(file_path)
-        if mime_type is None:
-             mime_type = 'application/octet-stream' # Type par défaut générique
-             
-        logger.debug(f"Début de l'upload vers Drive : '{filename}' (Type: {mime_type})...")
+            logger.debug(f"Début de l'upload (MCP) vers Drive : '{filename}' (Type: {mime_type})...")
 
-        file_metadata = {'name': filename}
-        if parent_id:
-            file_metadata['parents'] = [parent_id]
+            try:
+                raw_bytes = await asyncio.to_thread(self._read_file_bytes_sync, file_path)
+                b64_content = base64.b64encode(raw_bytes).decode("ascii")
 
-        try:
-            # On demande à Python d'ouvrir le fichier depuis le SSD
-            # MediaFileUpload est optimisé par Google pour lire par gros blocs (chunks)
-            from googleapiclient.http import MediaFileUpload
-            media = MediaFileUpload(file_path, mimetype=mime_type, resumable=True)
-            
-            file = self.service.files().create(
-                body=file_metadata,
-                media_body=media,
-                fields='id'
-            ).execute()
-            
-            uploaded_id = file.get('id')
-            logger.info(f"Fichier '{filename}' uploadé avec succès (ID: {uploaded_id}).")
-            return uploaded_id
-            
-        except Exception as e:
-            logger.error(f"Échec de l'upload de '{filename}' vers Google Drive : {e}")
-            raise GoogleAPIError(f"Upload physique échoué : {e}")
+                payload: Dict[str, Any] = {
+                    "title": filename,
+                    "base64Content": b64_content,
+                    "contentMimeType": mime_type,
+                    "disableConversionToGoogleType": True,
+                }
+                if parent_id:
+                    payload["parentId"] = parent_id
 
+                result = await mcp_client.call_tool(
+                    "drive",
+                    "create_file",
+                    payload,
+                    auto_approve_elicitation=True,
+                )
+                file_obj = self._extract_file_obj(result)
+                uploaded_id = file_obj.get("id")
+                logger.info(f"Fichier '{filename}' uploadé avec succès via MCP (ID: {uploaded_id}).")
+                return str(uploaded_id) if uploaded_id else None
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Échec de l'upload (MCP) de '{filename}' vers Google Drive : {e}")
+                raise GoogleAPIError(f"Upload physique échoué : {e}")
 
     async def lister_dossiers_drive(self, parent_id: Optional[str] = None) -> List[Dict[str, str]]:
         """
-        Liste tous les sous-dossiers contenus dans un dossier parent spécifique.
-        Méthode asynchrone non-bloquante.
+        Liste récursivement tous les sous-dossiers contenus sous un dossier parent spécifique
+        en utilisant l'opérateur MCP `ancestors` (cloisonnement garanti sans scanner tout le Drive).
         """
         async with self._lock:
-            return await asyncio.to_thread(self._lister_dossiers_drive_sync, parent_id)
+            mcp_client = self._get_mcp_client()
+            target_parent_id = parent_id or get_settings().TARGET_DRIVE_FOLDER_ID
 
-    def _lister_dossiers_drive_sync(self, parent_id: Optional[str] = None) -> List[Dict[str, str]]:
-        if not self.service:
-            raise GoogleAPIError("Service Drive non authentifié.")
-        
-        if not parent_id:
-            from src.core.config import get_settings
-            parent_id = get_settings().TARGET_DRIVE_FOLDER_ID
-            
-        logger.debug(f"Récupération de l'arborescence complète pour le parent ID : {parent_id}")
-        
-        # 1. On récupère la liste brute de TOUS les dossiers (rapide, 1 seule requête)
-        query = "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        
-        all_folders = []
-        page_token = None
-        
-        try:
-            while True:
-                results = self.service.files().list(
-                    q=query,
-                    pageSize=1000,
-                    fields="nextPageToken, files(id, name, parents)",
-                    pageToken=page_token
-                ).execute()
-                
-                all_folders.extend(results.get('files', []))
-                
-                page_token = results.get('nextPageToken', None)
-                if page_token is None:
-                    break
-                    
-            # 2. Construction d'un dictionnaire (parent -> liste d'enfants) pour un parcours local ultra-rapide
-            enfants_par_parent = {}
-            for f in all_folders:
-                parents = f.get('parents', [])
-                if parents:
-                    p_id = parents[0]
-                    if p_id not in enfants_par_parent:
-                        enfants_par_parent[p_id] = []
-                    enfants_par_parent[p_id].append(f)
-                    
-            # 3. Parcours récursif en partant UNIQUEMENT du dossier Collège (Cloisonnement garanti)
-            dossiers_cibles = []
-            
-            def explorer(dossier_id, chemin_actuel):
-                # On récupère les enfants directs de ce dossier
-                enfants = enfants_par_parent.get(dossier_id, [])
-                for enfant in enfants:
-                    nom_enfant = enfant.get('name')
-                    id_enfant = enfant.get('id')
-                    
-                    # Construction du chemin complet pour aider l'IA sémantiquement
-                    nouveau_chemin = f"{chemin_actuel} / {nom_enfant}" if chemin_actuel else nom_enfant
-                    
-                    dossiers_cibles.append({
-                        "id": id_enfant,
-                        "nom": nouveau_chemin
-                    })
-                    
-                    # La fonction s'appelle elle-même pour descendre au niveau suivant
-                    explorer(id_enfant, nouveau_chemin)
-                    
-            # Lancement de l'exploration depuis ta racine Collège
-            explorer(parent_id, "")
-            
-            logger.info(f"{len(dossiers_cibles)} sous-dossier(s) trouvés dans l'arborescence cible.")
-            return dossiers_cibles
-            
-        except Exception as e:
-            logger.error(f"Erreur lors de la récupération des dossiers Drive : {e}")
-            raise GoogleAPIError(f"Récupération de l'arborescence échouée : {e}")
+            logger.debug(
+                f"Récupération de l'arborescence Drive (MCP) pour le parent ID : {target_parent_id}"
+            )
+
+            escaped_parent = self._escape_query(target_parent_id)
+            query = (
+                f"'{escaped_parent}' in ancestors "
+                "and mimeType = 'application/vnd.google-apps.folder' "
+                "and trashed = false"
+            )
+
+            all_folders: List[Dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            page_token: Optional[str] = None
+            max_pages = 30
+
+            try:
+                for _ in range(max_pages):
+                    arguments: Dict[str, Any] = {
+                        "query": query,
+                        "pageSize": 100,
+                        "excludeContentSnippets": True,
+                    }
+                    if page_token:
+                        arguments["pageToken"] = page_token
+
+                    result = await mcp_client.call_tool("drive", "search_files", arguments)
+                    page_items = result.get("files", [])
+                    if isinstance(page_items, list):
+                        for item in page_items:
+                            if not isinstance(item, dict):
+                                continue
+                            fid = item.get("id")
+                            if fid and fid not in seen_ids:
+                                seen_ids.add(fid)
+                                all_folders.append(item)
+
+                    page_token = result.get("nextPageToken")
+                    if not page_token:
+                        break
+
+                # Construction de l'index parent -> enfants directs
+                enfants_par_parent: Dict[str, List[Dict[str, Any]]] = {}
+                for folder in all_folders:
+                    p_id = folder.get("parentId")
+                    if not p_id:
+                        parents_list = folder.get("parents")
+                        if isinstance(parents_list, list) and parents_list:
+                            p_id = parents_list[0]
+                    if p_id:
+                        enfants_par_parent.setdefault(str(p_id), []).append(folder)
+
+                dossiers_cibles: List[Dict[str, str]] = []
+
+                def explorer(dossier_id: str, chemin_actuel: str) -> None:
+                    enfants = sorted(
+                        enfants_par_parent.get(dossier_id, []),
+                        key=lambda x: str(x.get("title") or x.get("name") or "").lower(),
+                    )
+                    for enfant in enfants:
+                        nom_enfant = str(enfant.get("title") or enfant.get("name") or "")
+                        id_enfant = str(enfant.get("id", ""))
+                        if not id_enfant:
+                            continue
+                        nouveau_chemin = f"{chemin_actuel} / {nom_enfant}" if chemin_actuel else nom_enfant
+                        dossiers_cibles.append({"id": id_enfant, "nom": nouveau_chemin})
+                        explorer(id_enfant, nouveau_chemin)
+
+                explorer(target_parent_id, "")
+                logger.info(
+                    f"{len(dossiers_cibles)} sous-dossier(s) trouvés dans l'arborescence cible (MCP)."
+                )
+                return dossiers_cibles
+
+            except GoogleAPIError:
+                raise
+            except Exception as e:
+                logger.error(f"Erreur lors de la récupération des dossiers Drive (MCP) : {e}")
+                raise GoogleAPIError(f"Récupération de l'arborescence échouée : {e}")
