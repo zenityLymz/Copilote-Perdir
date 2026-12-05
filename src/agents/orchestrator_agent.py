@@ -1,4 +1,5 @@
-from typing import Optional, List, Callable
+import re
+from typing import Any, Optional, List, Callable
 from google import genai
 from google.genai import types
 
@@ -141,6 +142,60 @@ class OrchestratorAgent:
             logger.warning(f"Impossible de récupérer la mémoire de l'établissement (Drive injoignable ?) : {e}")
             return None
 
+    def _extract_clean_response_text(self, response: Any) -> str:
+        """
+        Extrait uniquement le texte destiné à l'utilisateur depuis une réponse Gemini,
+        en excluant les blocs de réflexion interne (parts marquées thought=True ou
+        fuites littérales de type [thought] / <thought>).
+
+        Args:
+            response (Any): L'objet GenerateContentResponse retourné par google-genai.
+
+        Returns:
+            str: Le texte final nettoyé de toute pensée interne.
+        """
+        thought_prefix_re = re.compile(r"^\s*(?:\[thought\]|<thought>|<thinking>)", re.IGNORECASE)
+        thought_block_re = re.compile(
+            r"(?:\[thought\].*?\[/thought\]|<thought>.*?</thought>|<thinking>.*?</thinking>)",
+            re.IGNORECASE | re.DOTALL,
+        )
+
+        candidates = getattr(response, "candidates", None)
+        if candidates and getattr(candidates[0], "content", None) and getattr(candidates[0].content, "parts", None):
+            raw_parts = candidates[0].content.parts
+            text_parts: List[str] = []
+            for part in raw_parts:
+                if getattr(part, "thought", False) is True:
+                    logger.debug("Part de réflexion interne (thought=True) ignorée.")
+                    continue
+                part_text = getattr(part, "text", None)
+                if isinstance(part_text, str) and part_text:
+                    text_parts.append(part_text)
+
+            # Si Gemini a émis un bloc [thought] dans une part dédiée suivie de la vraie réponse,
+            # on élimine proprement cette part parasite.
+            if len(text_parts) > 1:
+                non_thought_parts = [p for p in text_parts if not thought_prefix_re.match(p)]
+                if non_thought_parts and len(non_thought_parts) < len(text_parts):
+                    logger.warning(
+                        "Fuite de réflexion interne ([thought]) détectée dans une part dédiée et filtrée."
+                    )
+                    text_parts = non_thought_parts
+
+            combined = "".join(text_parts)
+        else:
+            combined = getattr(response, "text", None) or ""
+
+        # Suppression d'éventuels blocs explicitement délimités ([thought]...[/thought], <thought>...</thought>)
+        cleaned = thought_block_re.sub("", combined)
+
+        if thought_prefix_re.match(cleaned):
+            logger.warning(
+                "Préfixe de réflexion interne ([thought]) détecté sans balise de fermeture dans la réponse Gemini."
+            )
+
+        return cleaned.strip()
+
     async def process_user_request(self, user_message: str, chat_history: ChatHistory) -> str:
         """
         Traite une nouvelle demande du chef d'établissement.
@@ -176,18 +231,17 @@ class OrchestratorAgent:
                     system_instruction=system_prompt,
                     tools=self._get_available_tools(),
                     temperature=0.4,
+                    thinking_config=types.ThinkingConfig(include_thoughts=False),
                 ),
                 action_context="Orchestrateur_Agentic_Loop",
                 force_paid=True
             )
 
-            if not response.text:
+            final_text = self._extract_clean_response_text(response)
+            if not final_text:
                 raise AgentError("La réponse générée par l'Orchestrateur est vide.")
 
             # --- Filet de sécurité (car normalement géré par le prompt) : Nettoyage et conversion forcée du Markdown en HTML
-            import re
-            final_text = response.text.strip()
-            
             # 1. Convertir le gras Markdown (**texte**) en HTML (<b>texte</b>)
             final_text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', final_text)
             
