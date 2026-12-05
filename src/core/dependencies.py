@@ -7,7 +7,7 @@ Cela évite de recréer et reconnecter les services à chaque appel d'outil,
 garantissant ainsi des performances optimales et le respect des limites des serveurs.
 """
 from __future__ import annotations
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 # TYPE_CHECKING est Vrai pour l'éditeur de code (VS Code), 
 # mais Faux quand le programme s'exécute, ce qui évite l'import circulaire !
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from src.services.imap_service import IMAPService
     from src.services.chroma_service import ChromaDBService
     from src.services.google_drive_api import GoogleDriveService
+    from src.services.google_mcp_client import GoogleMCPClientService
     from src.services.telegram_bot import TelegramBotService
     from src.services.token_tracker import TokenTrackerService
     from src.services.gemini_router import GeminiRouterService
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
 _imap_service: Optional['IMAPService'] = None
 _chroma_service: Optional['ChromaDBService'] = None
 _drive_service: Optional['GoogleDriveService'] = None
+_mcp_client_service: Optional['GoogleMCPClientService'] = None
+_drive_rest_service: Optional[Any] = None
 _telegram_service: Optional['TelegramBotService'] = None
 _token_tracker_service: Optional['TokenTrackerService'] = None
 _gemini_router_service: Optional['GeminiRouterService'] = None
@@ -108,3 +111,23 @@ def get_academic_cloud_service() -> 'AcademicCloudService':
 def set_academic_cloud_service(service: 'AcademicCloudService') -> None:
     global _academic_cloud_service
     _academic_cloud_service = service
+
+# --- Service Client MCP Google Workspace ---
+def get_mcp_client_service() -> GoogleMCPClientService:
+    if _mcp_client_service is None:
+        raise RuntimeError("Le service Google MCP Client n'a pas été initialisé dans le registre.")
+    return _mcp_client_service
+
+def set_mcp_client_service(service: GoogleMCPClientService) -> None:
+    global _mcp_client_service
+    _mcp_client_service = service
+
+# --- Service Google Drive REST (dédié à la commande /drive) ---
+def get_drive_rest_service() -> Any:
+    if _drive_rest_service is None:
+        raise RuntimeError("Le service Google Drive REST n'a pas été initialisé dans le registre.")
+    return _drive_rest_service
+
+def set_drive_rest_service(service: Any) -> None:
+    global _drive_rest_service
+    _drive_rest_service = service

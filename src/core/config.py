@@ -55,9 +55,17 @@ class Settings(BaseSettings):
     PRICE_FLASH_LITE_INPUT: float = 0.30
     PRICE_FLASH_LITE_OUTPUT: float = 2.50
 
-    # --- Configuration Google API ---
+    # --- Configuration Google API (REST - utilisé par la commande /drive) ---
     GOOGLE_CREDENTIALS_PATH: str = "credentials.json"
     GOOGLE_TOKEN_PATH: str = "token.json"
+
+    # --- Configuration Google Workspace MCP (Agents IA) ---
+    GOOGLE_MCP_CREDENTIALS_PATH: str = "credentials_mcp.json"
+    GOOGLE_MCP_TOKEN_PATH: str = "token_mcp.json"
+    GOOGLE_MCP_CALENDAR_URL: str = "https://calendarmcp.googleapis.com/mcp/v1"
+    GOOGLE_MCP_DRIVE_URL: str = "https://drivemcp.googleapis.com/mcp/v1"
+    GOOGLE_MCP_TASKS_URL: str = "https://tasksmcp.googleapis.com/mcp/v1"
+    GOOGLE_MCP_TIMEOUT_SECONDS: float = 30.0
 
     # --- Fichiers Drive (Markdown) ---
     MEMOIRE_FILE_ID: str
