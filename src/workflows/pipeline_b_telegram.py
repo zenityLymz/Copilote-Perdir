@@ -1,4 +1,6 @@
 import os
+import re
+import html
 import asyncio
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -6,12 +8,14 @@ from typing import Optional
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 
 from src.utils import get_logger
 from src.agents import OrchestratorAgent
 from src.services import TelegramBotService
 from src.core import ChatHistory, ConversationTurn, get_settings
 from src.utils import split_telegram_message
+from src.utils.text_utils import sanitize_telegram_html
 from src.core.dependencies import get_gemini_router_service
 
 # Initialisation du logger
@@ -111,18 +115,28 @@ class PipelineBTelegram:
                 chat_history=self.chat_history
             )
             
-            # 4. Mettre à jour la mémoire avec la réponse IA et sauvegarder
-            async with self._memory_lock:
-                self.chat_history.turns.append(
-                    ConversationTurn(role="model", message=ai_response)
-                )
-                self._save_history()
+            # 4. Assainir le HTML pour garantir la compatibilité stricte avec Telegram ParseMode.HTML
+            sanitized_response = sanitize_telegram_html(ai_response) or ai_response.strip()
             
             # 5. Renvoyer la réponse de l'IA au chef d'établissement
             # Utilisation de text_utils pour éviter de crasher sur la limite de caractères Telegram (4096)
-            response_chunks = split_telegram_message(ai_response)
+            response_chunks = split_telegram_message(sanitized_response)
             for chunk in response_chunks:
-                await update.message.reply_text(chunk, parse_mode=ParseMode.HTML)
+                try:
+                    await update.message.reply_text(chunk, parse_mode=ParseMode.HTML)
+                except BadRequest as html_err:
+                    logger.warning(
+                        f"Rejet HTML Telegram ({html_err}), repli automatique en texte brut."
+                    )
+                    plain_chunk = html.unescape(re.sub(r"<[^>]+>", "", chunk)).strip() or chunk
+                    await update.message.reply_text(plain_chunk)
+
+            # 6. Mettre à jour la mémoire avec la réponse nettoyée une fois l'envoi réussi
+            async with self._memory_lock:
+                self.chat_history.turns.append(
+                    ConversationTurn(role="model", message=sanitized_response)
+                )
+                self._save_history()
                 
         except Exception as e:
             logger.error(f"Erreur critique lors du traitement du message par l'Orchestrateur : {e}", exc_info=True)

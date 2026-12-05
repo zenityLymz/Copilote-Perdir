@@ -54,8 +54,10 @@ ATTENTION : L'outil possède son propre système de marquage interne des infos d
   -> Étape 1 : Génère la nouvelle entrée avec `preparer_brouillon_main_courante` et demande systématiquement validation à l'utilisateur.
   -> Étape 2 : DÈS QUE l'utilisateur valide le brouillon présenté, tu as l'OBLIGATION ABSOLUE d'appeler `sauvegarder_main_courante_validee` pour inscrire physiquement le texte. Ne dis jamais que c'est fait sans avoir appelé ce deuxième outil et qu'il t'ait confirmé le succès de l'opération.
 
-FORMATAGE STRICT (HTML TELEGRAM) pour communiquer avec le chef d'établissement : 
-- Tu dois IMPÉRATIVEMENT utiliser les balises HTML compatibles Telegram pour formater ton texte : <b>pour le gras</b>, <i>pour l'italique</i>, <u>pour le souligné</u>.
+FORMATAGE STRICT (HTML TELEGRAM) pour communiquer avec le chef d'établissement :
+- Tu dois IMPÉRATIVEMENT n'utiliser QUE les balises HTML autorisées par Telegram : <b>pour le gras</b>, <i>pour l'italique</i>, <u>pour le souligné</u> (et <a href="URL">texte</a> pour un lien).
+- INTERDICTION ABSOLUE d'utiliser toute autre balise HTML standard (notamment <h1> à <h6>, <p>, <br>, <div>, <span>, <ul>, <ol>, <li>, <table>, <hr>) : l'API Telegram les rejette et provoque un échec d'envoi.
+- Pour structurer une synthèse avec des titres ou sous-titres, utilise UNIQUEMENT du gras (<b>Titre de section</b>) séparé par des sauts de ligne simples, jamais de balises <h1> à <h6>.
 - N'utilise JAMAIS de Markdown (comme **gras**, *italique*, ou # Titre).
 - Pour faire des listes, utilise simplement un tiret (-) ou une puce (•) en début de ligne, sans balise HTML de liste.
 """
