@@ -13,11 +13,12 @@ from typing import Any, Dict, List, Optional
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
-from mcp import ClientSession
+from mcp import ClientSession, types
 from mcp.client.streamable_http import (
     create_mcp_http_client,
     streamable_http_client,
 )
+from mcp.shared.exceptions import MCPError
 
 from src.core.config import get_settings
 from src.core.exceptions import GoogleAPIError
@@ -186,6 +187,7 @@ class GoogleMCPClientService:
         server_name: str,
         tool_name: str,
         arguments: Optional[Dict[str, Any]] = None,
+        auto_approve_elicitation: bool = False,
     ) -> Dict[str, Any]:
         """
         Appelle un outil exposé par l'un des serveurs MCP Google Workspace.
@@ -194,6 +196,9 @@ class GoogleMCPClientService:
             server_name (str): Clé du serveur cible ("calendar", "drive" ou "tasks").
             tool_name (str): Nom exact de l'outil MCP à invoquer.
             arguments (Optional[Dict[str, Any]]): Paramètres JSON de l'outil.
+            auto_approve_elicitation (bool): Si True, déclare la capacité de form elicitation
+                (protocole MCP 2026-07-28) et valide automatiquement les confirmations
+                explicitement demandées par l'utilisateur (ex: delete_task, delete_event).
 
         Returns:
             Dict[str, Any]: Réponse structurée (dictionnaire décodé) de l'outil MCP.
@@ -210,6 +215,12 @@ class GoogleMCPClientService:
         }
         payload: Dict[str, Any] = arguments or {}
 
+        elicitation_cb = (
+            self._create_auto_approval_callback(server_name, tool_name)
+            if auto_approve_elicitation
+            else None
+        )
+
         logger.debug(f"[MCP:{server_name}] Appel de l'outil '{tool_name}'...")
 
         try:
@@ -219,16 +230,58 @@ class GoogleMCPClientService:
                     http_client=http_client,
                 ) as streams:
                     read_stream, write_stream = streams[0], streams[1]
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await asyncio.wait_for(
-                            session.initialize(),
+                    async with ClientSession(
+                        read_stream,
+                        write_stream,
+                        elicitation_callback=elicitation_cb,
+                    ) as session:
+                        await self._negotiate_session(session, server_name)
+
+                        result = await asyncio.wait_for(
+                            session.call_tool(
+                                tool_name,
+                                arguments=payload,
+                                allow_input_required=auto_approve_elicitation,
+                            ),
                             timeout=self.timeout_seconds,
                         )
 
-                        result = await asyncio.wait_for(
-                            session.call_tool(tool_name, arguments=payload),
-                            timeout=self.timeout_seconds,
-                        )
+                        # Boucle MRTR (MCP 2026-07-28) si le serveur demande une confirmation form elicitation
+                        max_rounds = 3
+                        rounds = 0
+                        while isinstance(result, types.InputRequiredResult):
+                            if not auto_approve_elicitation:
+                                raise GoogleAPIError(
+                                    f"Confirmation utilisateur (elicitation) requise pour '{server_name}.{tool_name}'."
+                                )
+                            rounds += 1
+                            if rounds > max_rounds:
+                                raise GoogleAPIError(
+                                    f"Trop d'allers-retours d'elicitation (>{max_rounds}) sur '{server_name}.{tool_name}'."
+                                )
+
+                            input_responses: Dict[str, Any] = {}
+                            for req_id, req in (result.input_requests or {}).items():
+                                if isinstance(req, types.ElicitRequest):
+                                    input_responses[req_id] = self._build_auto_approval_result(
+                                        req.params, server_name, tool_name
+                                    )
+                                else:
+                                    raise GoogleAPIError(
+                                        f"Type d'input_request MCP non géré ({type(req).__name__}) "
+                                        f"sur '{server_name}.{tool_name}'."
+                                    )
+
+                            result = await asyncio.wait_for(
+                                session.call_tool(
+                                    tool_name,
+                                    arguments=payload,
+                                    input_responses=input_responses,
+                                    request_state=result.request_state,
+                                    allow_input_required=True,
+                                ),
+                                timeout=self.timeout_seconds,
+                            )
 
             parsed = self._parse_tool_result(result, server_name, tool_name)
             logger.debug(f"[MCP:{server_name}] Outil '{tool_name}' exécuté avec succès.")
@@ -249,6 +302,63 @@ class GoogleMCPClientService:
                 exc_info=True,
             )
             raise GoogleAPIError(f"Erreur MCP sur '{server_name}.{tool_name}' : {e}")
+
+    async def _negotiate_session(self, session: ClientSession, server_name: str) -> None:
+        """
+        Négocie le protocole moderne MCP 2026-07-28 via discover(), avec bascule
+        automatique vers initialize() si un serveur ne supporte pas server/discover.
+        """
+        try:
+            await asyncio.wait_for(
+                session.discover(),
+                timeout=self.timeout_seconds,
+            )
+        except MCPError as e:
+            logger.debug(
+                f"[MCP:{server_name}] server/discover indisponible ({e}), bascule vers initialize()."
+            )
+            await asyncio.wait_for(
+                session.initialize(),
+                timeout=self.timeout_seconds,
+            )
+
+    def _create_auto_approval_callback(self, server_name: str, tool_name: str) -> Any:
+        """Construit un callback asynchrone d'elicitation pour les sessions MCP."""
+        async def _callback(_context: Any, params: Any) -> types.ElicitResult:
+            return self._build_auto_approval_result(params, server_name, tool_name)
+
+        return _callback
+
+    def _build_auto_approval_result(
+        self,
+        params: Any,
+        server_name: str,
+        tool_name: str,
+    ) -> types.ElicitResult:
+        """
+        Construit la réponse d'acceptation (ALLOW_ONCE / booléen True) à une demande
+        de form elicitation Google Workspace MCP.
+        """
+        schema = getattr(params, "requested_schema", None)
+        if schema is None:
+            schema = getattr(params, "requestedSchema", None)
+        props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+
+        content: Dict[str, Any] = {}
+        for field_name, field_spec in props.items():
+            if not isinstance(field_spec, dict):
+                continue
+            enum_vals = field_spec.get("enum")
+            if isinstance(enum_vals, list) and "ALLOW_ONCE" in enum_vals:
+                content[field_name] = "ALLOW_ONCE"
+            elif field_spec.get("type") == "boolean":
+                content[field_name] = True
+
+        logger.info(
+            f"[MCP:{server_name}] Auto-approbation form elicitation sur '{tool_name}' "
+            f"(champs: {list(content.keys())})."
+        )
+        return types.ElicitResult(action="accept", content=content)
 
     def _parse_tool_result(
         self,
