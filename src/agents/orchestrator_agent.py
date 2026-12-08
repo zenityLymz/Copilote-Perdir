@@ -103,18 +103,24 @@ class OrchestratorAgent:
         if turns_to_process and turns_to_process[-1].message == current_user_message:
             turns_to_process = turns_to_process[:-1]
 
+        timestamp_prefix_re = re.compile(r"^\s*\[\d{2}/\d{2}/\d{4}\s+à\s+\d{2}:\d{2}\]\s*")
+
         for turn in turns_to_process:
             role = turn.role if turn.role in ["user", "model"] else "user"
-            
-            # --- INJECTION DE L'HORODATAGE ICI ---
-            # Donne la notion du temps à l'IA pour chaque message !
-            timestamp_str = turn.timestamp.strftime("%d/%m/%Y à %H:%M")
-            message_avec_temps = f"[{timestamp_str}] {turn.message}"
-            
+
+            # --- INJECTION DE L'HORODATAGE (UNIQUEMENT SUR LES TOURS UTILISATEUR) ---
+            # Préfixer aussi les réponses "model" incite Gemini à recopier [JJ/MM/AAAA à HH:MM]
+            # au début de sa sortie, ce qui peut casser son canal natif thought=True.
+            if role == "user":
+                timestamp_str = turn.timestamp.strftime("%d/%m/%Y à %H:%M")
+                formatted_text = f"[{timestamp_str}] {turn.message}"
+            else:
+                formatted_text = timestamp_prefix_re.sub("", turn.message).strip()
+
             formatted_history.append(
                 types.Content(
                     role=role,
-                    parts=[types.Part.from_text(text=message_avec_temps)]
+                    parts=[types.Part.from_text(text=formatted_text)]
                 )
             )
         return formatted_history
@@ -154,7 +160,11 @@ class OrchestratorAgent:
         Returns:
             str: Le texte final nettoyé de toute pensée interne.
         """
-        thought_prefix_re = re.compile(r"^\s*(?:\[thought\]|<thought>|<thinking>)", re.IGNORECASE)
+        timestamp_prefix_re = re.compile(r"^\s*(?:\[\d{2}/\d{2}/\d{4}\s+à\s+\d{2}:\d{2}\]\s*)+")
+        thought_prefix_re = re.compile(
+            r"^\s*(?:\[\d{2}/\d{2}/\d{4}[^\]]*\]\s*)*(?:\[thought\]|<thought>|<thinking>)",
+            re.IGNORECASE,
+        )
         thought_block_re = re.compile(
             r"(?:\[thought\].*?\[/thought\]|<thought>.*?</thought>|<thinking>.*?</thinking>)",
             re.IGNORECASE | re.DOTALL,
@@ -172,11 +182,14 @@ class OrchestratorAgent:
                 if isinstance(part_text, str) and part_text:
                     text_parts.append(part_text)
 
-            # Si Gemini a émis un bloc [thought] dans une part dédiée suivie de la vraie réponse,
-            # on élimine proprement cette part parasite.
+            # Si Gemini a émis un bloc [thought] (éventuellement précédé d'un horodatage copié)
+            # dans une part dédiée suivie de la vraie réponse, on élimine proprement cette part parasite.
             if len(text_parts) > 1:
                 non_thought_parts = [p for p in text_parts if not thought_prefix_re.match(p)]
                 if non_thought_parts and len(non_thought_parts) < len(text_parts):
+                    # Écarter aussi une éventuelle part initiale ne contenant qu'un horodatage isolé
+                    if len(non_thought_parts) > 1 and timestamp_prefix_re.fullmatch(non_thought_parts[0]):
+                        non_thought_parts = non_thought_parts[1:]
                     logger.warning(
                         "Fuite de réflexion interne ([thought]) détectée dans une part dédiée et filtrée."
                     )
@@ -188,6 +201,9 @@ class OrchestratorAgent:
 
         # Suppression d'éventuels blocs explicitement délimités ([thought]...[/thought], <thought>...</thought>)
         cleaned = thought_block_re.sub("", combined)
+
+        # Retrait d'un éventuel préfixe d'horodatage copié par mimétisme au début de la réponse
+        cleaned = timestamp_prefix_re.sub("", cleaned)
 
         if thought_prefix_re.match(cleaned):
             logger.warning(
