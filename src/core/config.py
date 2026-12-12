@@ -84,6 +84,11 @@ class Settings(BaseSettings):
     CHROMA_PERSIST_DIR: str = "data/chroma_db"
     EMBEDDING_MODEL_NAME: str = "gemini-embedding-001"
 
+    # --- Configuration Wake-on-LAN (Allumage à distance du PC de bureau) ---
+    WOL_PC_MAC: Optional[str] = None
+    WOL_BROADCAST_IP: str = "255.255.255.255"
+    WOL_PORT: int = 9
+
     # Comportement de Pydantic pour lire le fichier .env
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
