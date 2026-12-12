@@ -6,12 +6,14 @@ instancie les agents (Gemini) et lance les trois pipelines (A, B, C) de manière
 """
 
 import asyncio
+import html
 import os
 import logging
 from datetime import datetime
 from pathlib import Path
 
 from src.core.config import get_settings
+from src.core.exceptions import AssistantPerdirError
 from src.core.dependencies import (
     set_imap_service,
     get_imap_service,
@@ -44,6 +46,7 @@ from src.workflows import (
     PipelineAMails,
     PipelineBTelegram,
 )
+from src.services.wol_service import WakeOnLanService
 
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -361,6 +364,41 @@ async def drive_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except Exception:
             pass
 
+
+async def pc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Commande /pc déclenchée par le Perdir.
+    Envoie un Magic Packet Wake-on-LAN sur le réseau local pour allumer le PC de bureau,
+    sans solliciter l'Orchestrateur IA.
+    """
+    logger.info("Commande /pc (Wake-on-LAN) demandée par le Perdir.")
+
+    if not update.message:
+        return
+
+    try:
+        wol_service = WakeOnLanService()
+        normalized_mac = await wol_service.send_magic_packet()
+        await update.message.reply_text(
+            f"🔌 <b>Signal Wake-on-LAN envoyé !</b>\n"
+            f"PC cible : <code>{html.escape(normalized_mac)}</code>\n"
+            f"<i>Votre PC de bureau devrait démarrer dans quelques instants.</i>",
+            parse_mode="HTML",
+        )
+    except AssistantPerdirError as e:
+        logger.warning(f"Commande /pc impossible : {e}")
+        await update.message.reply_text(
+            f"⚠️ <b>Allumage impossible :</b> {html.escape(str(e))}",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error(f"Erreur technique lors de la commande /pc : {e}", exc_info=True)
+        await update.message.reply_text(
+            "⚠️ <b>Erreur technique</b> lors de l'envoi du signal Wake-on-LAN.",
+            parse_mode="HTML",
+        )
+
+
 async def main() -> None:
     """
     Fonction principale asynchrone orchestrant l'initialisation et le lancement des pipelines.
@@ -441,6 +479,9 @@ async def main() -> None:
 
         # Enregistrement de la commande /drive pour le Perdir
         telegram_service.register_command("drive", drive_command)
+
+        # Enregistrement de la commande /pc (Wake-on-LAN) pour le Perdir
+        telegram_service.register_command("pc", pc_command)
 
         # Raccordement du gestionnaire de messages naturels Telegram vers le Pipeline B
         telegram_service.register_message_handler(pipeline_b.process_telegram_message)
